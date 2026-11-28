@@ -18,6 +18,8 @@ built on **nftables**. It doesn't use iptables, but the two can run side by side
   log need **no password** for members of the `easyfw` group. Changing rules
   asks for the root password.
 * Starts at boot through `/etc/rc.d/rc.firewall` (run by `rc.inet2`).
+  
+<img width="722" height="679" alt="image" src="https://github.com/user-attachments/assets/070ffcc3-296c-4a34-b58c-5003bf001cb7" />
 
 ## Install
 
