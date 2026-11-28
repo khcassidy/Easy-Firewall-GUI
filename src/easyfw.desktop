@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Easy Firewall
+GenericName=Firewall
+Comment=Choose which incoming connections are allowed
+Exec=/usr/local/bin/easyfw-gui
+Icon=security-high
+Terminal=false
+Categories=Qt;KDE;System;Security;
+Keywords=nftables;iptables;security;ports;network;

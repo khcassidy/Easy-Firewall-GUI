@@ -1,0 +1,1050 @@
+#!/usr/bin/python3
+"""Easy Firewall - a simple GUI for the easyfw nftables firewall."""
+
+import copy
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import sys
+import time
+
+from PyQt6.QtCore import QProcess, Qt, QTimer
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+from PyQt6.QtGui import QColor, QFont, QIcon, QKeySequence, QShortcut
+from PyQt6.QtWidgets import (
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+APP_NAME = "Easy Firewall"
+HELPER_CANDIDATES = ["/usr/local/sbin/easyfw",
+                     os.path.join(os.path.dirname(os.path.abspath(__file__)), "easyfw")]
+INSTALLED_HELPER = HELPER_CANDIDATES[0]
+
+
+def load_backend():
+    """Reuse the helper's validation code so GUI and backend always agree."""
+    for path in HELPER_CANDIDATES:
+        if os.path.exists(path):
+            loader = importlib.machinery.SourceFileLoader("easyfw_backend", path)
+            spec = importlib.util.spec_from_loader("easyfw_backend", loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod
+    sys.exit("easyfw helper not found - run install.sh first")
+
+
+fw = load_backend()
+
+PROTO_LABELS = {"tcp": "TCP", "udp": "UDP", "both": "TCP + UDP"}
+
+# name, description, [ (ports, proto), ... ]
+PRESETS = [
+    ("SSH", "Remote login with ssh / sftp", [("22", "tcp")]),
+    ("Web server", "HTTP and HTTPS (ports 80 and 443)", [("80,443", "tcp")]),
+    ("KDE Connect", "Phone integration (KDE Connect / GSConnect)", [("1714-1764", "both")]),
+    ("Windows file sharing (Samba)", "Share folders with Windows / Samba", [("139,445", "tcp"), ("137,138", "udp")]),
+    ("Network discovery (mDNS / Avahi)", "Find printers and shares on the LAN (.local names)", [("5353", "udp")]),
+    ("Printer sharing (CUPS)", "Let others print to your printers", [("631", "tcp")]),
+    ("Syncthing", "File synchronisation", [("22000", "both"), ("21027", "udp")]),
+    ("NFS server", "Unix network file sharing", [("2049", "tcp"), ("111", "both")]),
+    ("VNC remote desktop", "VNC displays :0 - :10", [("5900-5910", "tcp")]),
+    ("RDP remote desktop", "Remote Desktop Protocol (KRDP, xrdp)", [("3389", "tcp")]),
+    ("DNS server", "If this machine serves DNS (dnsmasq, bind)", [("53", "both")]),
+    ("BitTorrent", "Incoming peer connections", [("6881-6889", "both")]),
+    ("Steam Remote Play", "Stream games to other devices", [("27031-27036", "udp"), ("27036-27037", "tcp")]),
+    ("Minecraft server", "Java edition default port", [("25565", "tcp")]),
+    ("Jellyfin media server", "Web UI / streaming", [("8096", "tcp")]),
+    ("Plex media server", "Web UI / streaming", [("32400", "tcp")]),
+]
+
+# well-known ports that are not presets (only used to label the blocked log)
+EXTRA_PORT_NAMES = [
+    ("67-68", "udp", "DHCP"), ("123", "udp", "NTP time"), ("1900", "udp", "UPnP / SSDP"),
+    ("3702", "udp", "WS-Discovery"), ("5355", "both", "LLMNR name lookup"),
+    ("17500", "udp", "Dropbox LAN sync"), ("23", "tcp", "Telnet"), ("21", "tcp", "FTP"),
+    ("25", "tcp", "SMTP mail"), ("3306", "tcp", "MySQL"), ("5432", "tcp", "PostgreSQL"),
+]
+
+
+def port_service(proto, port):
+    """Human name for a port seen in the log, or ''."""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return ""
+    proto = (proto or "").lower()
+    candidates = [(ports, pr, name) for name, _d, parts in PRESETS for ports, pr in parts]
+    candidates += EXTRA_PORT_NAMES
+    for ports, pr, name in candidates:
+        if pr != "both" and pr != proto:
+            continue
+        for part in ports.split(","):
+            lo, _, hi = part.partition("-")
+            if int(lo) <= port <= int(hi or lo):
+                return name
+    return ""
+
+
+def is_local_address(addr):
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_link_local
+
+
+SOURCE_ANY, SOURCE_LAN, SOURCE_ADDR = "Anyone", "Local network only", "Specific addresses or networks"
+
+
+def source_label(src):
+    return {"any": "Anyone", "lan": "Local network"}.get(src, src)
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+# --------------------------------------------------------------------------
+# dialogs
+# --------------------------------------------------------------------------
+
+class RuleDialog(QDialog):
+    """Add or edit an allowed service."""
+
+    def __init__(self, parent, rule=None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit allowed service" if rule else "Allow a service")
+        self.setMinimumWidth(460)
+        self.result_rules = []
+        self.preset_parts = None
+
+        form = QFormLayout()
+        self.preset = QComboBox()
+        self.preset.addItem("Custom port…")
+        for name, desc, _ in PRESETS:
+            self.preset.addItem(name)
+            self.preset.setItemData(self.preset.count() - 1, desc, Qt.ItemDataRole.ToolTipRole)
+        self.preset.currentIndexChanged.connect(self.on_preset)
+        if not rule:
+            form.addRow("Service:", self.preset)
+
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet("color: palette(placeholder-text);")
+        if not rule:
+            form.addRow("", self.hint)
+
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("e.g. My web app")
+        form.addRow("Name:", self.name)
+
+        self.ports = QLineEdit()
+        self.ports.setPlaceholderText("e.g. 8080   or   80,443   or   6000-6010")
+        form.addRow("Port(s):", self.ports)
+
+        self.proto = QComboBox()
+        for key in ("tcp", "udp", "both"):
+            self.proto.addItem(PROTO_LABELS[key], key)
+        form.addRow("Protocol:", self.proto)
+
+        self.source = QComboBox()
+        self.source.addItems([SOURCE_ANY, SOURCE_LAN, SOURCE_ADDR])
+        self.source.currentIndexChanged.connect(self.on_source)
+        form.addRow("Allow from:", self.source)
+
+        self.addr = QLineEdit()
+        self.addr.setPlaceholderText("e.g. 192.168.1.50   or   192.168.1.0/24, 10.0.0.0/8")
+        self.addr.setToolTip("One or more addresses or networks (IPv4 or IPv6), separated by commas")
+        self.addr.setEnabled(False)
+        form.addRow("Address:", self.addr)
+
+        self.error = QLabel()
+        self.error.setStyleSheet("color: #c0392b;")
+        self.error.setWordWrap(True)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.on_ok)
+        buttons.rejected.connect(self.reject)
+
+        lay = QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addWidget(self.error)
+        lay.addWidget(buttons)
+
+        if rule:
+            self.name.setText(rule["name"])
+            self.ports.setText(rule["ports"])
+            self.proto.setCurrentIndex(self.proto.findData(rule["proto"]))
+            src = rule.get("source", "any")
+            if src == "any":
+                self.source.setCurrentText(SOURCE_ANY)
+            elif src == "lan":
+                self.source.setCurrentText(SOURCE_LAN)
+            else:
+                self.source.setCurrentText(SOURCE_ADDR)
+                self.addr.setText(src)
+            self.enabled = rule.get("enabled", True)
+        else:
+            self.enabled = True
+            self.source.setCurrentText(SOURCE_LAN)   # safest default
+            self.on_preset(0)
+
+    def on_preset(self, idx):
+        if idx == 0:
+            self.preset_parts = None
+            self.hint.setText("Enter the port your program listens on.")
+            for w in (self.name, self.ports, self.proto):
+                w.setEnabled(True)
+            return
+        name, desc, parts = PRESETS[idx - 1]
+        self.preset_parts = parts
+        self.name.setText(name)
+        self.ports.setText(" + ".join(f"{p}/{PROTO_LABELS[pr]}" for p, pr in parts)
+                           if len(parts) > 1 else parts[0][0])
+        if len(parts) == 1:
+            self.proto.setCurrentIndex(self.proto.findData(parts[0][1]))
+        self.hint.setText(desc)
+        self.ports.setEnabled(False)
+        self.proto.setEnabled(False)
+
+    def on_source(self, _):
+        self.addr.setEnabled(self.source.currentText() == SOURCE_ADDR)
+        if self.addr.isEnabled():
+            self.addr.setFocus()
+
+    def on_ok(self):
+        src = {SOURCE_ANY: "any", SOURCE_LAN: "lan"}.get(self.source.currentText(),
+                                                       self.addr.text().strip())
+        name = self.name.text().strip()
+        if self.preset_parts:
+            parts = self.preset_parts
+        else:
+            parts = [(self.ports.text(), self.proto.currentData())]
+        rules = []
+        for i, (ports, proto) in enumerate(parts):
+            label = name
+            if len(parts) > 1:
+                label = f"{name} ({PROTO_LABELS[proto]})"
+            rules.append({"name": label, "ports": ports, "proto": proto,
+                          "source": src, "enabled": self.enabled})
+        try:
+            cleaned = fw.validate({"rules": rules})["rules"]
+        except fw.ConfigError as e:
+            self.error.setText(str(e).split(": ", 1)[-1] if "rule" in str(e) else str(e))
+            return
+        self.result_rules = cleaned
+        self.accept()
+
+
+class TextDialog(QDialog):
+    def __init__(self, parent, title, text):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(760, 560)
+        view = QPlainTextEdit(text)
+        view.setReadOnly(True)
+        view.setFont(QFont("monospace"))
+        view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addWidget(view)
+        lay.addWidget(close)
+
+
+class SortItem(QTableWidgetItem):
+    """Table cell that sorts by a hidden key (numbers, timestamps) not by text."""
+
+    def __init__(self, text, key=None):
+        super().__init__(text)
+        self.key = text.lower() if key is None else key
+
+    def __lt__(self, other):
+        a, b = self.key, getattr(other, "key", other.text())
+        try:
+            return a < b
+        except TypeError:          # mixed types: fall back to text
+            return str(a) < str(b)
+
+
+PERIODS = [("All", None), ("Last hour", 3600), ("Today", "today"),
+           ("Last 24 hours", 86400), ("Last 7 days", 7 * 86400)]
+LOG_COLS = ["First seen", "Last seen", "Times", "Interface", "From", "Protocol", "Port"]
+C_FIRST, C_LAST, C_TIMES, C_IFACE, C_FROM, C_PROTO, C_PORT = range(7)
+
+
+class LogDialog(QDialog):
+    """Recently blocked incoming connections: filter, sort, one-click 'allow'."""
+
+    def __init__(self, main, entries):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle("Blocked connections")
+        self.resize(1000, 600)
+        self.all_entries = []
+        self.rows = []
+
+        info = QLabel("Incoming connections the firewall blocked. If something you need is "
+                      "listed, select it and click <b>Allow this port</b>. "
+                      "Click a column header to sort.")
+        info.setWordWrap(True)
+
+        # --- filter bar -------------------------------------------------------
+        self.period = QComboBox()
+        for label, _ in PERIODS:
+            self.period.addItem(label)
+        self.f_from = QLineEdit()
+        self.f_from.setPlaceholderText("address or network")
+        self.f_from.setToolTip("Part of an address (e.g. 192.168.1) or a network (e.g. 10.0.0.0/8)")
+        self.f_port = QLineEdit()
+        self.f_port.setPlaceholderText("e.g. 22 or 1-1024")
+        self.f_port.setMaximumWidth(140)
+        self.f_proto = QComboBox()
+        self.f_iface = QComboBox()
+        self.group = QCheckBox("Group repeats")
+        self.group.setChecked(True)
+        self.group.setToolTip("Show each address / protocol / port once, with how many times it was seen")
+        clear = QPushButton(QIcon.fromTheme("edit-clear"), "Clear")
+        clear.setToolTip("Clear all filters")
+        clear.clicked.connect(self.clear_filters)
+
+        bar = QHBoxLayout()
+        for label, w in (("Period:", self.period), ("From:", self.f_from), ("Port:", self.f_port),
+                         ("Protocol:", self.f_proto), ("Interface:", self.f_iface)):
+            bar.addWidget(QLabel(label))
+            bar.addWidget(w)
+        bar.addSpacing(8)
+        bar.addWidget(self.group)
+        bar.addWidget(clear)
+
+        for w in (self.period, self.f_proto, self.f_iface):
+            w.currentIndexChanged.connect(self.refilter)
+        for w in (self.f_from, self.f_port):
+            w.textChanged.connect(self.refilter)
+        self.group.toggled.connect(self.refilter)
+
+        # --- table ------------------------------------------------------------
+        self.table = QTableWidget(0, len(LOG_COLS))
+        self.table.setHorizontalHeaderLabels(LOG_COLS)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(C_FROM, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(C_PORT, QHeaderView.ResizeMode.Stretch)
+        hh.setSortIndicatorShown(True)
+        self.table.itemSelectionChanged.connect(self.on_select)
+        self.table.itemDoubleClicked.connect(lambda _: self.allow_btn.isEnabled() and self.on_allow())
+
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setStyleSheet("color: palette(placeholder-text);")
+
+        self.allow_btn = QPushButton(QIcon.fromTheme("list-add"), "Allow this port…")
+        self.allow_btn.setEnabled(False)
+        self.allow_btn.clicked.connect(self.on_allow)
+        refresh = QPushButton(QIcon.fromTheme("view-refresh"), "Refresh")
+        refresh.clicked.connect(lambda: main.open_log(self))
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        row = QHBoxLayout()
+        row.addWidget(self.allow_btn)
+        row.addStretch()
+        row.addWidget(refresh)
+        row.addWidget(close)
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(info)
+        lay.addLayout(bar)
+        lay.addWidget(self.table)
+        lay.addWidget(self.summary)
+        lay.addLayout(row)
+
+        self.table.sortItems(C_LAST, Qt.SortOrder.DescendingOrder)
+        self.fill(entries)
+
+    # ------------------------------------------------------------------ data
+    def fill(self, entries):
+        """New data from the helper (oldest first). Keeps the current filters."""
+        self.all_entries = entries
+        for combo, key in ((self.f_proto, "proto"), (self.f_iface, "iface")):
+            current = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("All")
+            combo.addItems(sorted({e.get(key, "") for e in entries if e.get(key)}))
+            i = combo.findText(current)
+            combo.setCurrentIndex(i if i >= 0 else 0)
+            combo.blockSignals(False)
+        self.refilter()
+
+    def clear_filters(self):
+        for w in (self.period, self.f_proto, self.f_iface):
+            w.blockSignals(True)
+            w.setCurrentIndex(0)
+            w.blockSignals(False)
+        for w in (self.f_from, self.f_port):
+            w.blockSignals(True)
+            w.clear()
+            w.blockSignals(False)
+        self.refilter()
+
+    def build_filter(self):
+        """Return a predicate for entries, and mark invalid filter fields red."""
+        tests = []
+        label, period = PERIODS[self.period.currentIndex()]
+        if period is not None:
+            if period == "today":
+                lt = time.localtime()
+                cutoff = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+            else:
+                cutoff = time.time() - period
+            tests.append(lambda e: e.get("ts") is not None and e["ts"] >= cutoff)
+
+        text = self.f_from.text().strip()
+        if text:
+            try:
+                net = ipaddress.ip_network(text, strict=False) if ("/" in text or
+                      text.count(".") == 3 or text.count(":") >= 2) else None
+            except ValueError:
+                net = None
+
+            def from_ok(e, net=net, text=text.lower()):
+                if net is not None:
+                    try:
+                        return ipaddress.ip_address(e.get("src", "")) in net
+                    except ValueError:
+                        return False
+                return text in e.get("src", "").lower()
+            tests.append(from_ok)
+
+        ptext = self.f_port.text().strip()
+        self.f_port.setStyleSheet("")
+        if ptext:
+            try:
+                ranges = []
+                for part in fw.parse_ports(ptext):
+                    lo, _, hi = part.partition("-")
+                    ranges.append((int(lo), int(hi or lo)))
+
+                def port_ok(e, ranges=ranges):
+                    try:
+                        p = int(e.get("dport", ""))
+                    except ValueError:
+                        return False
+                    return any(lo <= p <= hi for lo, hi in ranges)
+                tests.append(port_ok)
+            except fw.ConfigError:
+                self.f_port.setStyleSheet("border: 1px solid #c0392b;")
+
+        for combo, key in ((self.f_proto, "proto"), (self.f_iface, "iface")):
+            if combo.currentIndex() > 0:
+                want = combo.currentText()
+                tests.append(lambda e, k=key, w=want: e.get(k) == w)
+        return lambda e: all(t(e) for t in tests)
+
+    def refilter(self):
+        keep = self.build_filter()
+        matching = [e for e in self.all_entries if keep(e)]
+        grouped = self.group.isChecked()
+
+        if grouped:
+            groups = {}
+            for e in matching:   # oldest first
+                key = (e.get("iface"), e.get("src"), e.get("proto"), e.get("dport"))
+                g = groups.get(key)
+                if g is None:
+                    groups[key] = dict(e, count=1, first=e.get("time", ""), first_ts=e.get("ts"))
+                else:
+                    g.update(time=e.get("time", ""), ts=e.get("ts"), raw=e.get("raw", ""))
+                    g["count"] += 1
+            self.rows = list(groups.values())
+        else:
+            self.rows = [dict(e, count=1, first=e.get("time", ""), first_ts=e.get("ts"))
+                         for e in matching]
+
+        self.table.setColumnHidden(C_FIRST, not grouped)
+        self.table.setColumnHidden(C_TIMES, not grouped)
+        self.table.horizontalHeaderItem(C_LAST).setText("Last seen" if grouped else "Time")
+
+        sort_col = self.table.horizontalHeader().sortIndicatorSection()
+        sort_order = self.table.horizontalHeader().sortIndicatorOrder()
+        self.table.setSortingEnabled(False)
+        self.table.clearSpans()
+        self.table.clearContents()
+        self.table.setRowCount(len(self.rows))
+        for r, e in enumerate(self.rows):
+            port = e.get("dport", "")
+            name = port_service(e.get("proto"), port)
+            try:
+                port_key = int(port)
+            except ValueError:
+                port_key = 0
+            try:
+                src_key = (0, int(ipaddress.ip_address(e.get("src", ""))))
+            except ValueError:
+                src_key = (1, 0)
+            cells = [
+                SortItem(e["first"], e.get("first_ts") or 0),
+                SortItem(e.get("time", ""), e.get("ts") or 0),
+                SortItem(str(e["count"]), e["count"]),
+                SortItem(e.get("iface", "")),
+                SortItem(e.get("src", ""), src_key),
+                SortItem(e.get("proto", "")),
+                SortItem(f"{port}  ({name})" if name else port, port_key),
+            ]
+            cells[C_TIMES].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            cells[0].setData(Qt.ItemDataRole.UserRole, r)      # index into self.rows
+            for c, item in enumerate(cells):
+                item.setToolTip(e.get("raw", ""))
+                self.table.setItem(r, c, item)
+        self.table.setSortingEnabled(True)
+        self.table.sortItems(sort_col, sort_order)
+
+        if not self.rows:
+            self.table.setSortingEnabled(False)
+            self.table.setRowCount(1)
+            msg = ("Nothing blocked yet (or logging is switched off)." if not self.all_entries
+                   else "Nothing matches these filters.")
+            self.table.setItem(0, 0, QTableWidgetItem(msg))
+            self.table.setSpan(0, 0, 1, len(LOG_COLS))
+
+        total = len(self.all_entries)
+        oldest = next((e.get("time") for e in self.all_entries if e.get("time")), None)
+        parts = [f"Showing {len(self.rows):,} row(s) for {len(matching):,} of {total:,} blocked packets."]
+        if oldest:
+            parts.append(f"The log goes back to {oldest}.")
+        parts.append("Older entries are removed when the system log is rotated (weekly); "
+                     "only the last 5,000 are loaded.")
+        self.summary.setText(" ".join(parts))
+        self.on_select()
+
+    # ------------------------------------------------------------- actions
+    def on_select(self):
+        e = self.selected()
+        self.allow_btn.setEnabled(bool(e and e.get("dport") and e.get("proto") in ("TCP", "UDP")))
+
+    def selected(self):
+        rows = self.table.selectionModel().selectedRows()
+        if not rows or not self.rows:
+            return None
+        item = self.table.item(rows[0].row(), 0)
+        idx = item.data(Qt.ItemDataRole.UserRole) if item else None
+        return self.rows[idx] if isinstance(idx, int) and idx < len(self.rows) else None
+
+    def on_allow(self):
+        e = self.selected()
+        if not e:
+            return
+        name = port_service(e["proto"], e["dport"]) or f"Port {e['dport']}"
+        # something from the local network -> only allow the local network
+        source = "lan" if is_local_address(e.get("src", "")) else "any"
+        rule = {"name": name, "ports": e["dport"],
+                "proto": e["proto"].lower(), "source": source, "enabled": True}
+        dlg = RuleDialog(self, rule)
+        dlg.setWindowTitle("Allow a service")
+        if dlg.exec():
+            self.main.add_rules(dlg.result_rules)
+            self.main.statusBar().showMessage("Rule added - click Apply to activate it.", 8000)
+
+
+# --------------------------------------------------------------------------
+# main window
+# --------------------------------------------------------------------------
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(QIcon.fromTheme("security-high"))
+        self.resize(720, 640)
+        self.proc = None
+        self.dirty = False
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setSpacing(12)
+
+        # --- status banner ---------------------------------------------
+        self.banner = QFrame()
+        self.banner.setFrameShape(QFrame.Shape.StyledPanel)
+        b = QHBoxLayout(self.banner)
+        b.setContentsMargins(16, 12, 16, 12)
+        self.banner_icon = QLabel()
+        b.addWidget(self.banner_icon)
+        texts = QVBoxLayout()
+        self.banner_title = QLabel()
+        f = self.banner_title.font()
+        f.setPointSizeF(f.pointSizeF() * 1.5)
+        f.setBold(True)
+        self.banner_title.setFont(f)
+        self.banner_text = QLabel()
+        self.banner_text.setWordWrap(True)
+        texts.addWidget(self.banner_title)
+        texts.addWidget(self.banner_text)
+        b.addLayout(texts, 1)
+        self.toggle_btn = QPushButton()
+        self.toggle_btn.setMinimumHeight(36)
+        self.toggle_btn.setMinimumWidth(140)
+        self.toggle_btn.clicked.connect(self.on_toggle)
+        self.lock_btn = QPushButton(QIcon.fromTheme("system-lock-screen"), "Lockdown")
+        self.lock_btn.setMinimumHeight(36)
+        self.lock_btn.setMinimumWidth(140)
+        self.lock_btn.setToolTip("Emergency: block ALL network traffic in and out, immediately")
+        self.lock_btn.clicked.connect(self.on_lockdown)
+        btns = QVBoxLayout()
+        btns.addWidget(self.toggle_btn)
+        btns.addWidget(self.lock_btn)
+        b.addLayout(btns)
+        root.addWidget(self.banner)
+
+        # --- options -----------------------------------------------------
+        opts = QGroupBox("Options")
+        o = QVBoxLayout(opts)
+        self.cb_ping = QCheckBox("Answer ping requests")
+        self.cb_lan = QCheckBox("Trust my local network (allow everything from 192.168.x.x, 10.x.x.x, …)")
+        self.cb_lan.setToolTip("Only use this on a home or office network you trust - "
+                               "not on public Wi-Fi.")
+        self.cb_log = QCheckBox("Log blocked connections (so you can see what was blocked)")
+        for cb in (self.cb_ping, self.cb_lan, self.cb_log):
+            cb.toggled.connect(self.mark_dirty)
+            o.addWidget(cb)
+        root.addWidget(opts)
+
+        # --- rules -------------------------------------------------------
+        grp = QGroupBox("Allowed incoming connections")
+        g = QVBoxLayout(grp)
+        expl = QLabel("Everything coming <b>in</b> is blocked except the services below. "
+                      "Outgoing connections (browsing, updates, …) are always allowed.")
+        expl.setWordWrap(True)
+        g.addWidget(expl)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Service", "Port(s)", "Protocol", "From"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c in (1, 2, 3):
+            hh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.itemChanged.connect(self.on_item_changed)
+        self.table.itemDoubleClicked.connect(lambda _: self.on_edit())
+        self.table.itemSelectionChanged.connect(self.update_buttons)
+        g.addWidget(self.table)
+
+        rb = QHBoxLayout()
+        self.add_btn = QPushButton(QIcon.fromTheme("list-add"), "Add…")
+        self.add_btn.clicked.connect(self.on_add)
+        self.edit_btn = QPushButton(QIcon.fromTheme("document-edit"), "Edit…")
+        self.edit_btn.clicked.connect(self.on_edit)
+        self.del_btn = QPushButton(QIcon.fromTheme("list-remove"), "Remove")
+        self.del_btn.clicked.connect(self.on_remove)
+        for w in (self.add_btn, self.edit_btn, self.del_btn):
+            rb.addWidget(w)
+        rb.addStretch()
+        g.addLayout(rb)
+        root.addWidget(grp, 1)
+        QShortcut(QKeySequence.StandardKey.Delete, self.table, activated=self.on_remove)
+
+        # --- bottom bar --------------------------------------------------
+        bottom = QHBoxLayout()
+        self.log_btn = QPushButton(QIcon.fromTheme("view-list-details"), "Blocked log…")
+        self.log_btn.clicked.connect(lambda: self.open_log())
+        self.show_btn = QPushButton(QIcon.fromTheme("document-preview"), "Active rules…")
+        self.show_btn.clicked.connect(self.on_show)
+        self.revert_btn = QPushButton(QIcon.fromTheme("edit-undo"), "Revert")
+        self.revert_btn.clicked.connect(self.on_revert)
+        self.apply_btn = QPushButton(QIcon.fromTheme("dialog-ok-apply"), "Apply")
+        self.apply_btn.setDefault(True)
+        self.apply_btn.setMinimumWidth(110)
+        self.apply_btn.clicked.connect(lambda: self.save_and_apply())
+        bottom.addWidget(self.log_btn)
+        bottom.addWidget(self.show_btn)
+        bottom.addStretch()
+        bottom.addWidget(self.revert_btn)
+        bottom.addWidget(self.apply_btn)
+        root.addLayout(bottom)
+
+        if not os.path.exists(INSTALLED_HELPER):
+            QMessageBox.warning(self, APP_NAME,
+                                "Easy Firewall is not installed yet.\n\n"
+                                "Run  install.sh  as root first (e.g.  su -c ./install.sh ), then start the app again.")
+        self.load_from_disk()
+
+        # keep the banner live (on/off may be changed from the tray icon,
+        # and the blocked counts keep moving)
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.timeout.connect(lambda: self.proc is None and self.update_banner())
+        self.refresh_timer.start(3000)
+
+    # ------------------------------------------------------------------ state
+    def load_from_disk(self):
+        raw = read_json(fw.CONF_FILE)
+        self.first_run = raw is None
+        try:
+            self.cfg = fw.validate(raw) if raw is not None else copy.deepcopy(fw.DEFAULT_CONFIG)
+        except fw.ConfigError:
+            self.cfg = copy.deepcopy(fw.DEFAULT_CONFIG)
+        self.saved_cfg = copy.deepcopy(self.cfg)
+        self.populate()
+        self.set_dirty(False)
+
+    def runtime_on(self):
+        st = read_json(fw.STATE_FILE)
+        return bool(st and st.get("state") == "on")
+
+    def populate(self):
+        for cb, key in ((self.cb_ping, "allow_ping"), (self.cb_lan, "trust_lan"),
+                        (self.cb_log, "log_blocked")):
+            cb.blockSignals(True)
+            cb.setChecked(self.cfg[key])
+            cb.blockSignals(False)
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(self.cfg["rules"]))
+        for r, rule in enumerate(self.cfg["rules"]):
+            name = QTableWidgetItem(rule["name"])
+            name.setFlags(name.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            name.setCheckState(Qt.CheckState.Checked if rule["enabled"] else Qt.CheckState.Unchecked)
+            name.setToolTip("Untick to temporarily block this service without deleting it")
+            self.table.setItem(r, 0, name)
+            self.table.setItem(r, 1, QTableWidgetItem(rule["ports"].replace(",", ", ")))
+            self.table.setItem(r, 2, QTableWidgetItem(PROTO_LABELS[rule["proto"]]))
+            self.table.setItem(r, 3, QTableWidgetItem(source_label(rule["source"])))
+        self.table.blockSignals(False)
+        self.update_buttons()
+
+    def collect(self):
+        self.cfg["allow_ping"] = self.cb_ping.isChecked()
+        self.cfg["trust_lan"] = self.cb_lan.isChecked()
+        self.cfg["log_blocked"] = self.cb_log.isChecked()
+        return self.cfg
+
+    def mark_dirty(self, *_):
+        self.collect()
+        self.set_dirty(self.cfg != self.saved_cfg)
+
+    def set_dirty(self, dirty):
+        self.dirty = dirty
+        self.apply_btn.setEnabled(dirty)
+        self.revert_btn.setEnabled(dirty)
+        self.setWindowTitle(APP_NAME + (" *" if dirty else ""))
+        self.update_banner()
+
+    def lockdown_since(self):
+        """Time the lockdown was engaged, or None when not in lockdown."""
+        try:
+            with open(fw.LOCKDOWN_FLAG) as f:
+                return f.read().strip() or "?"
+        except OSError:
+            return None
+
+    def update_banner(self):
+        on = self.runtime_on()
+        locked = self.lockdown_since()
+        self.toggle_btn.setVisible(not locked)
+        if locked:
+            self.lock_btn.setText("Lift lockdown…")
+            self.lock_btn.setStyleSheet("")
+        else:
+            self.lock_btn.setText("Lockdown")
+            self.lock_btn.setStyleSheet(
+                "QPushButton { background: #7b1010; color: white; font-weight: bold; "
+                "border: 1px solid #ffffff80; border-radius: 4px; padding: 4px 10px; }"
+                "QPushButton:hover { background: #9b1515; }")
+        if locked:
+            color, icon = "#2b0a0a", "system-lock-screen"
+            title = "LOCKDOWN — all network traffic is blocked"
+            text = (f"Nothing can get in or out, including connections that were already open. "
+                    f"Only programs on this computer can still talk to each other. "
+                    f"Engaged {locked}. Stays on after a reboot until you lift it.")
+        elif on:
+            color, icon = "#27ae60", "security-high"
+            title = "Firewall is ON"
+            text = "Incoming connections are blocked, except the services you allow below."
+            self.toggle_btn.setText("Turn off")
+        else:
+            color, icon = "#c0392b", "security-low"
+            title = "Firewall is OFF"
+            text = "Your computer accepts all incoming connections."
+            text += " Choose what to allow below, then click Turn on."
+            self.toggle_btn.setText("Turn on")
+        stats = fw.read_stats()
+        if on and stats and not locked:
+            text += (f"<br>{stats['last_24h']:,} blocked attempts in the last 24 hours "
+                     f"({stats['last_hour']:,} in the last hour).")
+        if self.dirty:
+            text += "  <b>You have changes that are not applied yet.</b>"
+        if color != getattr(self, "_banner_color", None):
+            self._banner_color = color
+            self.banner.setStyleSheet(
+                f"QFrame {{ background: {color}; border-radius: 8px; }}"
+                f"QLabel {{ color: white; background: transparent; }}")
+            self.banner_icon.setPixmap(QIcon.fromTheme(icon).pixmap(48, 48))
+        self.banner_title.setText(title)
+        self.banner_text.setText(text)
+
+    def update_buttons(self):
+        has = bool(self.table.selectionModel().selectedRows()) and bool(self.cfg["rules"])
+        self.edit_btn.setEnabled(has)
+        self.del_btn.setEnabled(has)
+
+    # ---------------------------------------------------------------- rules
+    def selected_row(self):
+        rows = self.table.selectionModel().selectedRows()
+        return rows[0].row() if rows else None
+
+    def add_rules(self, rules):
+        self.cfg["rules"].extend(rules)
+        self.populate()
+        self.table.selectRow(len(self.cfg["rules"]) - 1)
+        self.mark_dirty()
+
+    def on_add(self):
+        dlg = RuleDialog(self)
+        if dlg.exec():
+            self.add_rules(dlg.result_rules)
+
+    def on_edit(self):
+        r = self.selected_row()
+        if r is None:
+            return
+        dlg = RuleDialog(self, self.cfg["rules"][r])
+        if dlg.exec():
+            self.cfg["rules"][r] = dlg.result_rules[0]
+            self.populate()
+            self.table.selectRow(r)
+            self.mark_dirty()
+
+    def on_remove(self):
+        r = self.selected_row()
+        if r is None:
+            return
+        del self.cfg["rules"][r]
+        self.populate()
+        if self.cfg["rules"]:
+            self.table.selectRow(min(r, len(self.cfg["rules"]) - 1))
+        self.mark_dirty()
+
+    def on_item_changed(self, item):
+        if item.column() == 0 and item.row() < len(self.cfg["rules"]):
+            self.cfg["rules"][item.row()]["enabled"] = item.checkState() == Qt.CheckState.Checked
+            self.mark_dirty()
+
+    def on_revert(self):
+        self.load_from_disk()
+
+    # ------------------------------------------------------- privileged calls
+    def run_priv(self, args, done, stdin=None):
+        """Run the helper as root through pkexec (polkit password prompt)."""
+        if self.proc is not None:
+            return
+        if not os.path.exists(INSTALLED_HELPER):
+            QMessageBox.critical(self, APP_NAME, "Easy Firewall is not installed. "
+                                 "Run  install.sh  as root first (e.g.  su -c ./install.sh ).")
+            return
+        self.proc = QProcess(self)
+        self.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.statusBar().showMessage("Waiting for administrator password…")
+
+        def finished(code, _status):
+            out = bytes(self.proc.readAllStandardOutput()).decode(errors="replace")
+            err = bytes(self.proc.readAllStandardError()).decode(errors="replace")
+            self.proc = None
+            QApplication.restoreOverrideCursor()
+            self.setEnabled(True)
+            self.statusBar().clearMessage()
+            if code in (126, 127) and not out:
+                self.statusBar().showMessage("Cancelled - administrator password was not given.", 6000)
+                return
+            if code != 0:
+                QMessageBox.critical(self, APP_NAME, "That did not work:\n\n" +
+                                     (err.strip() or out.strip() or f"exit code {code}"))
+                return
+            done(out)
+
+        self.proc.finished.connect(finished)
+        self.proc.start("pkexec", [INSTALLED_HELPER, *args])
+        if stdin is not None:
+            self.proc.write(stdin.encode())
+        self.proc.closeWriteChannel()
+
+    def save_and_apply(self, enabled=None):
+        cfg = copy.deepcopy(self.collect())
+        # "Apply" keeps the firewall in whatever on/off state the banner shows;
+        # only the big Turn on / Turn off button changes it.
+        cfg["enabled"] = self.runtime_on() if enabled is None else enabled
+
+        def done(_out):
+            self.cfg = cfg
+            self.saved_cfg = copy.deepcopy(cfg)
+            self.first_run = False
+            self.set_dirty(False)
+            self.statusBar().showMessage(
+                "Firewall turned on." if self.runtime_on() else "Settings saved. Firewall is off.", 6000)
+
+        self.run_priv(["save"], done, stdin=json.dumps(cfg))
+
+    def on_lockdown(self):
+        if self.lockdown_since():
+            self.run_priv(["unlock"], lambda _out: (
+                self.update_banner(),
+                self.statusBar().showMessage("Lockdown lifted - network traffic is back to normal.", 8000)))
+            return
+        box = QMessageBox(QMessageBox.Icon.Warning, APP_NAME,
+                          "<b>Block ALL network traffic now?</b>", parent=self)
+        box.setInformativeText(
+            "Everything in and out is blocked immediately, including connections that are "
+            "already open (downloads, calls, remote sessions...). Only programs on this "
+            "computer can still talk to each other.\n\n"
+            "The lockdown stays on, even after a reboot, until you lift it.")
+        go = box.addButton("Lock down now", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is not go:
+            return
+        self.run_priv(["lockdown"], lambda _out: (
+            self.update_banner(),
+            self.statusBar().showMessage("LOCKDOWN engaged - all network traffic is blocked.", 10000)))
+
+    def on_toggle(self):
+        if self.runtime_on():
+            if QMessageBox.question(self, APP_NAME,
+                                    "Turn the firewall off?\n\nAll incoming connections will be allowed "
+                                    "until you turn it back on (it also stays off after a reboot).") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+        turn_on = not self.runtime_on()
+        if self.dirty:
+            # unsaved rule changes: save them too (this asks for the password)
+            self.save_and_apply(enabled=turn_on)
+            return
+
+        def done(_out):
+            self.cfg["enabled"] = self.saved_cfg["enabled"] = turn_on
+            self.update_banner()
+            self.statusBar().showMessage("Firewall turned on." if turn_on else "Firewall turned off.", 6000)
+
+        # plain on/off: no password needed for members of the "easyfw" group
+        self.run_priv(["enable" if turn_on else "disable"], done)
+
+    def on_show(self):
+        self.run_priv(["show"], lambda out: TextDialog(self, "Active firewall rules", out).exec())
+
+    def open_log(self, existing=None):
+        def done(out):
+            try:
+                entries = json.loads(out)
+            except ValueError:
+                entries = []
+            if existing:
+                existing.fill(entries)
+            else:
+                self.log_dialog = LogDialog(self, entries)
+                self.log_dialog.exec()
+                self.log_dialog = None
+        if existing is None and getattr(self, "log_dialog", None):
+            self.log_dialog.raise_()
+            self.log_dialog.activateWindow()
+            return
+        self.run_priv(["log", "5000"], done)
+
+    def bring_to_front(self):
+        """Called when the app is launched again (tray click, menu)."""
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        top = QApplication.activeModalWidget() or self
+        top.raise_()
+        top.activateWindow()
+
+    def closeEvent(self, ev):
+        if self.dirty:
+            ans = QMessageBox.question(
+                self, APP_NAME, "You have changes that are not applied. Apply them now?",
+                QMessageBox.StandardButton.Apply | QMessageBox.StandardButton.Discard |
+                QMessageBox.StandardButton.Cancel)
+            if ans == QMessageBox.StandardButton.Cancel:
+                ev.ignore()
+                return
+            if ans == QMessageBox.StandardButton.Apply:
+                ev.ignore()
+                self.save_and_apply()
+
+                # close once the save has finished successfully
+                def check():
+                    if self.proc is None:
+                        if not self.dirty:
+                            self.close()
+                    else:
+                        self.proc.finished.connect(lambda *_: check())
+                check()
+                return
+        ev.accept()
+
+
+INSTANCE_NAME = f"easyfw-gui-{os.getuid()}"
+
+
+def forward_to_running_instance(app, msg):
+    """If the app is already open, ask it to come to the front and return True."""
+    sock = QLocalSocket()
+    sock.connectToServer(INSTANCE_NAME)
+    if not sock.waitForConnected(500):
+        return False
+    sock.write(msg.encode() + b"\n")
+    sock.flush()
+    sock.waitForBytesWritten(500)
+    sock.disconnectFromServer()
+    return True
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setDesktopFileName("easyfw")
+    want_log = "--log" in sys.argv[1:]
+
+    # single instance: a second launch just raises the existing window
+    if forward_to_running_instance(app, "log" if want_log else "show"):
+        return
+    QLocalServer.removeServer(INSTANCE_NAME)  # stale socket from a crash
+    server = QLocalServer()
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    server.listen(INSTANCE_NAME)
+
+    w = MainWindow()
+
+    def on_connection():
+        conn = server.nextPendingConnection()
+
+        def on_read():
+            msg = bytes(conn.readAll()).decode(errors="replace").strip()
+            w.bring_to_front()
+            if msg == "log":
+                QTimer.singleShot(0, w.open_log)
+        conn.readyRead.connect(on_read)
+        conn.disconnected.connect(conn.deleteLater)
+    server.newConnection.connect(on_connection)
+
+    w.show()
+    if want_log:
+        QTimer.singleShot(0, w.open_log)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

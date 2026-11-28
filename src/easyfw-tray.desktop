@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Easy Firewall Tray
+GenericName=Firewall status
+Comment=Firewall on/off and blocked connections in the system tray
+Exec=/usr/local/bin/easyfw-tray
+Icon=security-high
+Terminal=false
+Categories=Qt;KDE;System;Security;
+NoDisplay=false
+X-KDE-autostart-phase=2

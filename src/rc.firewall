@@ -1,0 +1,17 @@
+#!/bin/sh
+# /etc/rc.d/rc.firewall - start/stop the Easy Firewall (easyfw).
+# Run automatically at boot by /etc/rc.d/rc.inet2 when executable.
+# Configure it with the "Easy Firewall" app (easyfw-gui).
+
+EASYFW=/usr/local/sbin/easyfw
+
+case "$1" in
+  start|stop|restart|status)
+    [ -x "$EASYFW" ] || { echo "rc.firewall: $EASYFW not found"; exit 1; }
+    exec "$EASYFW" "$1"
+    ;;
+  *)
+    echo "usage: $0 start|stop|restart|status"
+    exit 1
+    ;;
+esac

@@ -1,0 +1,346 @@
+#!/usr/bin/python3
+"""Easy Firewall tray icon: on/off state and blocked-attempt counter.
+
+Left click  : open Easy Firewall
+Right click : menu (turn on/off, blocked log, ...)
+
+Reads /run/easyfw.state and /run/easyfw.stats (written by the root helper
+and its monitor), so it never needs a password just to display things.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+
+from PyQt6.QtCore import QProcess, QRectF, Qt, QTimer
+from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+
+HELPER = "/usr/local/sbin/easyfw"
+GUI = "/usr/local/bin/easyfw-gui"
+POLL_MS = 3000
+INSTANCE_NAME = f"easyfw-tray-{os.getuid()}"
+SELF = os.path.abspath(__file__)
+
+
+def file_versions():
+    """mtimes of our own code; when install.sh replaces it we restart ourselves."""
+    out = []
+    for path in (SELF, fw.LOADED_FROM):
+        try:
+            out.append(os.stat(path).st_mtime_ns)
+        except OSError:
+            out.append(None)
+    return out
+
+
+def load_backend():
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "easyfw")
+    for path in (HELPER, here):
+        if os.path.exists(path):
+            loader = importlib.machinery.SourceFileLoader("easyfw_backend", path)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("easyfw_backend", loader))
+            loader.exec_module(mod)
+            mod.LOADED_FROM = path
+            return mod
+    sys.exit("easyfw helper not found - run install.sh first")
+
+
+fw = load_backend()
+
+
+def short_count(n):
+    if n < 1000:
+        return str(n)
+    if n < 10000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    if n < 1_000_000:
+        return f"{n // 1000}k"
+    return f"{n // 1_000_000}M"
+
+
+def shield_pixmap(on, size):
+    """Fallback icon when the theme has no security-* icons."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    s = size
+    path = QPainterPath()
+    path.moveTo(s * 0.5, s * 0.06)
+    path.lineTo(s * 0.88, s * 0.2)
+    path.cubicTo(s * 0.88, s * 0.6, s * 0.72, s * 0.82, s * 0.5, s * 0.95)
+    path.cubicTo(s * 0.28, s * 0.82, s * 0.12, s * 0.6, s * 0.12, s * 0.2)
+    path.closeSubpath()
+    p.fillPath(path, QColor("#27ae60" if on else "#c0392b"))
+    p.end()
+    return pm
+
+
+def draw_padlock(pm):
+    """White padlock on a dark disc, bottom-right - the lockdown marker."""
+    size = pm.width()
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    d = size * 0.62
+    disc = QRectF(size - d, size - d, d, d)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#1b1b1b"))
+    p.drawEllipse(disc)
+    # body
+    bw, bh = d * 0.50, d * 0.36
+    body = QRectF(disc.center().x() - bw / 2, disc.center().y() - bh * 0.15, bw, bh)
+    p.setBrush(QColor("white"))
+    p.drawRoundedRect(body, d * 0.05, d * 0.05)
+    # shackle
+    pen = p.pen()
+    pen.setStyle(Qt.PenStyle.SolidLine)
+    pen.setColor(QColor("white"))
+    pen.setWidthF(max(1.2, d * 0.09))
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    sw = bw * 0.62
+    shackle = QRectF(disc.center().x() - sw / 2, body.top() - sw * 0.75, sw, sw * 1.2)
+    p.drawArc(shackle, 0, 180 * 16)
+    p.end()
+
+
+def make_icon(on, badge, locked=False):
+    """Theme shield icon with an optional count badge, or a padlock in lockdown."""
+    icon = QIcon()
+    for size in (16, 22, 24, 32, 48, 64):
+        theme = QIcon.fromTheme("security-high" if on and not locked else "security-low")
+        pm = theme.pixmap(size, size) if not theme.isNull() else \
+            shield_pixmap(on and not locked, size)
+        if pm.width() != size:
+            pm = pm.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+        if locked:
+            pm = pm.copy()
+            draw_padlock(pm)
+            icon.addPixmap(pm)
+            continue
+        if badge and size >= 16:
+            pm = pm.copy()
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            f = QFont()
+            f.setBold(True)
+            # shrink the text until the badge fits inside the icon
+            px = max(7, int(size * 0.42))
+            while True:
+                f.setPixelSize(px)
+                p.setFont(f)
+                tw = p.fontMetrics().horizontalAdvance(badge)
+                if tw + size * 0.18 <= size or px <= 6:
+                    break
+                px -= 1
+            h = size * 0.56
+            w = max(h, tw + size * 0.18)
+            r = QRectF(size - w, size - h, w, h)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#e67e22"))
+            p.drawRoundedRect(r, h / 2, h / 2)
+            p.setPen(QColor("white"))
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, badge)
+            p.end()
+        icon.addPixmap(pm)
+    return icon
+
+
+class Tray(QSystemTrayIcon):
+    def __init__(self):
+        super().__init__()
+        self.proc = None
+        self.last_key = None
+        self.on = False
+        self.locked = False
+        self.versions = file_versions()
+        self.pending_update = False
+
+        menu = QMenu()
+        self.title_act = menu.addAction("")
+        self.title_act.setEnabled(False)
+        self.stats_act = menu.addAction("")
+        self.stats_act.setEnabled(False)
+        menu.addSeparator()
+        self.toggle_act = menu.addAction("")
+        self.toggle_act.triggered.connect(self.toggle)
+        self.lock_act = menu.addAction("")
+        self.lock_act.triggered.connect(self.lockdown)
+        menu.addSeparator()
+        menu.addAction(QIcon.fromTheme("configure"), "Open Easy Firewall…", self.open_gui)
+        menu.addAction(QIcon.fromTheme("view-list-details"), "Blocked log…",
+                       lambda: self.open_gui("--log"))
+        menu.addSeparator()
+        menu.addAction(QIcon.fromTheme("application-exit"), "Hide tray icon",
+                       QApplication.instance().quit)
+        self.setContextMenu(menu)
+        self.menu = menu
+        self.activated.connect(self.on_activated)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(POLL_MS)
+        self.refresh()
+
+    # ------------------------------------------------------------------
+    def check_for_update(self):
+        now = file_versions()
+        if now == self.versions or None in now:
+            self.pending_update = False
+            return
+        if not self.pending_update:
+            self.pending_update = True   # wait one more round so the copy is finished
+            return
+        # new version installed: replace this process with it (same PID)
+        server = getattr(QApplication.instance(), "instance_server", None)
+        if server is not None:
+            server.close()               # free the single-instance name for the new code
+        self.hide()
+        os.execv(sys.executable, [sys.executable, SELF, *sys.argv[1:]])
+
+    def refresh(self):
+        self.check_for_update()
+        state = None
+        try:
+            with open(fw.STATE_FILE) as f:
+                state = json.load(f).get("state")
+        except (OSError, ValueError):
+            pass
+        stats = fw.read_stats()
+        self.on = state == "on"
+        self.locked = os.path.exists(fw.LOCKDOWN_FLAG)
+        hour = stats["last_hour"] if (stats and self.on) else 0
+        badge = short_count(hour) if hour else ""
+
+        key = (self.on, badge, self.locked)
+        if key != self.last_key:
+            self.setIcon(make_icon(self.on, badge, self.locked))
+            self.last_key = key
+
+        self.toggle_act.setVisible(not self.locked)
+        if self.locked:
+            self.lock_act.setText("Lift lockdown…")
+            self.lock_act.setIcon(QIcon.fromTheme("system-unlock", QIcon.fromTheme("object-unlocked")))
+            self.title_act.setText("LOCKDOWN — all traffic blocked")
+            self.stats_act.setVisible(False)
+            self.setToolTip("Easy Firewall — LOCKDOWN\nAll network traffic in and out is blocked.\n"
+                            "Right-click → Lift lockdown… to restore.")
+            return
+        self.lock_act.setText("Lockdown — block everything")
+        self.lock_act.setIcon(QIcon.fromTheme("system-lock-screen"))
+
+        if self.on:
+            title = "Firewall is ON"
+            self.toggle_act.setText("Turn firewall off")
+            self.toggle_act.setIcon(QIcon.fromTheme("security-low"))
+        else:
+            title = "Firewall is OFF"
+            self.toggle_act.setText("Turn firewall on")
+            self.toggle_act.setIcon(QIcon.fromTheme("security-high"))
+        if stats and self.on:
+            lines = [f"{stats['last_10min']:,} blocked in the last 10 minutes",
+                     f"{stats['last_hour']:,} in the last hour",
+                     f"{stats['last_24h']:,} in the last 24 hours"]
+            self.stats_act.setText(f"{stats['last_hour']:,} blocked in the last hour · "
+                                   f"{stats['last_24h']:,} in 24 h")
+            self.stats_act.setVisible(True)
+        elif self.on:
+            lines = ["(blocked counter not running yet)"]
+            self.stats_act.setVisible(False)
+        else:
+            lines = ["All incoming connections are allowed."]
+            self.stats_act.setVisible(False)
+        self.title_act.setText(title)
+        self.setToolTip(f"Easy Firewall — {title}\n" + "\n".join(lines))
+
+    def on_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.open_gui()
+
+    def open_gui(self, *args):
+        # startDetached: the GUI is not our child, so no zombie is left behind
+        # when a second launch hands over to the running window and exits.
+        program = GUI if os.path.exists(GUI) else \
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "easyfw-gui")
+        QProcess.startDetached(program, [a for a in args if isinstance(a, str)])
+
+    def run_helper(self, command, success_msg, icon=QSystemTrayIcon.MessageIcon.Information):
+        """Run the root helper via pkexec and report the outcome as a notification."""
+        if self.proc is not None:
+            return
+        self.proc = QProcess(self)
+
+        def done(code, _status):
+            err = bytes(self.proc.readAllStandardError()).decode(errors="replace").strip()
+            self.proc = None
+            self.refresh()
+            if code == 0:
+                self.showMessage("Easy Firewall", success_msg, icon, 5000)
+            elif code not in (126, 127):  # 126/127 = password dialog cancelled
+                self.showMessage("Easy Firewall", err or f"Failed (exit code {code})",
+                                 QSystemTrayIcon.MessageIcon.Critical, 8000)
+
+        self.proc.finished.connect(done)
+        self.proc.start("pkexec", [HELPER, command])
+
+    def toggle(self):
+        if self.on:
+            self.run_helper("disable", "Firewall turned off - all incoming connections are allowed.")
+        else:
+            self.run_helper("enable", "Firewall turned on.")
+
+    def lockdown(self):
+        if self.locked:
+            self.run_helper("unlock", "Lockdown lifted - network traffic is back to normal.")
+            return
+        box = QMessageBox(QMessageBox.Icon.Warning, "Easy Firewall",
+                          "<b>Block ALL network traffic now?</b>")
+        box.setInformativeText(
+            "Everything in and out is blocked immediately, including connections that are "
+            "already open. It stays on, even after a reboot, until you lift it.")
+        go = box.addButton("Lock down now", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is go:
+            self.run_helper("lockdown", "LOCKDOWN engaged - all network traffic is blocked.",
+                            QSystemTrayIcon.MessageIcon.Warning)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("Easy Firewall tray")
+    app.setDesktopFileName("easyfw-tray")
+    app.setQuitOnLastWindowClosed(False)
+
+    # single instance: if a tray is already running, leave it alone
+    probe = QLocalSocket()
+    probe.connectToServer(INSTANCE_NAME)
+    if probe.waitForConnected(500):
+        print("easyfw-tray is already running.")
+        return
+    QLocalServer.removeServer(INSTANCE_NAME)  # stale name from a crash
+    app.instance_server = QLocalServer()
+    app.instance_server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    app.instance_server.listen(INSTANCE_NAME)
+
+    # At login the panel may appear a moment after us - wait for it.
+    def start(tries=[0]):
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            app.tray = Tray()
+            app.tray.show()
+        elif tries[0] < 30:
+            tries[0] += 1
+            QTimer.singleShot(1000, start)
+        else:
+            sys.exit("easyfw-tray: no system tray available")
+    start()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

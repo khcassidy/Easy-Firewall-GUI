@@ -1,0 +1,31 @@
+// Easy Firewall: let members of the "easyfw" group, sitting at the machine
+// (local, active session - not ssh), turn the firewall on/off and view the
+// active rules / blocked log, and engage or lift the emergency lockdown,
+// WITHOUT a password.
+// Changing rules ("easyfw save") still asks for the root password.
+//
+// To also allow changing rules without a password, add
+//     "/usr/local/sbin/easyfw save"
+// to the list below.
+
+polkit.addRule(function(action, subject) {
+    if (action.id != "org.easyfw.helper")
+        return polkit.Result.NOT_HANDLED;
+    if (!subject.local || !subject.active || !subject.isInGroup("easyfw"))
+        return polkit.Result.NOT_HANDLED;
+
+    var cmd = action.lookup("command_line");
+    var allowed = [
+        "/usr/local/sbin/easyfw enable",
+        "/usr/local/sbin/easyfw disable",
+        "/usr/local/sbin/easyfw show",
+        // emergency lockdown. To make lifting it ask for the root password
+        // again, remove the "unlock" line.
+        "/usr/local/sbin/easyfw lockdown",
+        "/usr/local/sbin/easyfw unlock"
+    ];
+    if (allowed.indexOf(cmd) >= 0 || /^\/usr\/local\/sbin\/easyfw log [0-9]+$/.test(cmd))
+        return polkit.Result.YES;
+
+    return polkit.Result.NOT_HANDLED;
+});

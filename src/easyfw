@@ -1,0 +1,734 @@
+#!/usr/bin/python3 -I
+"""easyfw - simple nftables firewall backend (runs as root).
+
+Commands:
+  easyfw start|apply     load the firewall from /etc/easyfw/config.json
+  easyfw stop            unload the firewall (allow everything)
+  easyfw restart         stop + start
+  easyfw status          print on/off and the active ruleset
+  easyfw enable|disable  turn the firewall on/off (and remember it)
+  easyfw lockdown        EMERGENCY: block ALL traffic in and out (except loopback)
+  easyfw unlock          lift the lockdown
+  easyfw save            read a new config (JSON) on stdin, validate, save, apply
+  easyfw show            print the active nftables ruleset
+  easyfw log [N]         print the last N blocked-connection log lines (JSON)
+  easyfw stats           print the current blocked-attempt statistics (no root needed)
+  easyfw monitor         run the stats monitor in the foreground (normally auto-started)
+  easyfw stop-monitor    stop the background stats monitor
+  easyfw generate [FILE] print the ruleset a config would produce (no root needed)
+  easyfw version         print the version
+
+The monitor (root) reads the "blocked" counter every few seconds and writes
+world-readable statistics to /run/easyfw.stats, so the tray icon / GUI can
+show them without asking for a password.
+
+Only touches its own nftables table ("inet easyfw"); other tables
+(docker, libvirt, iptables-nft, ...) are left alone.
+"""
+
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "1.1.2"
+
+CONF_DIR = "/etc/easyfw"
+CONF_FILE = os.path.join(CONF_DIR, "config.json")
+RULES_FILE = os.path.join(CONF_DIR, "easyfw.nft")
+STATE_FILE = "/run/easyfw.state"
+STATS_FILE = "/run/easyfw.stats"
+MONITOR_PID = "/run/easyfw-monitor.pid"
+MONITOR_INTERVAL = 2  # seconds
+NFT = "/usr/sbin/nft"
+TABLE = "easyfw"
+LOCK_TABLE = "easyfw_lockdown"
+LOCKDOWN_FLAG = os.path.join(CONF_DIR, "lockdown")   # exists = lockdown engaged
+LOG_PREFIX = "easyfw-blocked: "
+
+LAN4 = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16"
+LAN6 = "fc00::/7, fe80::/10"
+
+DEFAULT_CONFIG = {
+    "version": 1,
+    "enabled": True,
+    "allow_ping": True,
+    "trust_lan": False,
+    "log_blocked": True,
+    "rules": [],
+}
+
+NAME_RE = re.compile(r"^[A-Za-z0-9 _.,:()/+\-]{1,60}$")
+
+
+class ConfigError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# validation
+# --------------------------------------------------------------------------
+
+def parse_ports(text):
+    """'22' / '80,443' / '1714-1764' / '80, 8000-8100' -> list of nft tokens."""
+    if not isinstance(text, (str, int)):
+        raise ConfigError("ports must be text")
+    text = str(text).replace(" ", "")
+    if not text:
+        raise ConfigError("no port given")
+    out = []
+    for part in text.split(","):
+        m = re.fullmatch(r"(\d{1,5})(?:-(\d{1,5}))?", part)
+        if not m:
+            raise ConfigError(f"bad port '{part}'")
+        lo = int(m.group(1))
+        hi = int(m.group(2)) if m.group(2) else lo
+        if not (1 <= lo <= 65535 and 1 <= hi <= 65535) or lo > hi:
+            raise ConfigError(f"port out of range '{part}'")
+        out.append(f"{lo}-{hi}" if hi != lo else str(lo))
+    if len(out) > 64:
+        raise ConfigError("too many ports in one rule")
+    return out
+
+
+def parse_source(text):
+    """'any' / 'lan' / one or more IPv4/IPv6 addresses or networks.
+
+    Several entries may be separated by commas, semicolons or spaces.
+    Returns 'any', 'lan' or a list of ip_network objects (duplicates removed).
+    """
+    text = (text or "any").strip().lower()
+    if text in ("any", "lan"):
+        return text
+    nets = []
+    for part in re.split(r"[,;\s]+", text):
+        if not part:
+            continue
+        try:
+            net = ipaddress.ip_network(part, strict=False)
+        except ValueError:
+            raise ConfigError(f"bad source address '{part}'")
+        if net not in nets:
+            nets.append(net)
+    if not nets:
+        raise ConfigError("no source address given")
+    if len(nets) > 64:
+        raise ConfigError("too many source addresses in one rule (max 64)")
+    return nets
+
+
+def format_source(src):
+    """Normalised text form for the config file / GUI."""
+    if src in ("any", "lan"):
+        return src
+    return ", ".join(str(n.network_address) if n.prefixlen == n.max_prefixlen else str(n)
+                     for n in src)
+
+
+def validate(cfg):
+    if not isinstance(cfg, dict):
+        raise ConfigError("config must be an object")
+    clean = dict(DEFAULT_CONFIG)
+    for key in ("enabled", "allow_ping", "trust_lan", "log_blocked"):
+        if key in cfg:
+            if not isinstance(cfg[key], bool):
+                raise ConfigError(f"{key} must be true/false")
+            clean[key] = cfg[key]
+    rules = cfg.get("rules", [])
+    if not isinstance(rules, list) or len(rules) > 500:
+        raise ConfigError("rules must be a list (max 500)")
+    clean["rules"] = []
+    for i, r in enumerate(rules, 1):
+        if not isinstance(r, dict):
+            raise ConfigError(f"rule {i} is not an object")
+        name = str(r.get("name", "")).strip() or f"Rule {i}"
+        if not NAME_RE.match(name):
+            raise ConfigError(f"rule {i}: name may only use letters, digits and  _.,:()/+-")
+        proto = r.get("proto", "tcp")
+        if proto not in ("tcp", "udp", "both"):
+            raise ConfigError(f"rule '{name}': protocol must be tcp, udp or both")
+        ports = parse_ports(r.get("ports", ""))
+        source = parse_source(r.get("source", "any"))
+        enabled = r.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ConfigError(f"rule '{name}': enabled must be true/false")
+        clean["rules"].append({
+            "name": name,
+            "ports": ",".join(ports),
+            "proto": proto,
+            "source": format_source(source),
+            "enabled": enabled,
+        })
+    return clean
+
+
+# --------------------------------------------------------------------------
+# ruleset generation
+# --------------------------------------------------------------------------
+
+def rule_lines(r):
+    ports = parse_ports(r["ports"])
+    pset = ports[0] if len(ports) == 1 else "{ " + ", ".join(ports) + " }"
+    if r["proto"] == "both":
+        match = f"meta l4proto {{ tcp, udp }} th dport {pset}"
+    else:
+        match = f"{r['proto']} dport {pset}"
+    comment = f'comment "{r["name"]}"'
+    src = parse_source(r["source"])
+    if src == "any":
+        return [f"{match} accept {comment}"]
+    if src == "lan":
+        return [f"ip saddr {{ {LAN4} }} {match} accept {comment}",
+                f"ip6 saddr {{ {LAN6} }} {match} accept {comment}"]
+    lines = []
+    for version, fam in ((4, "ip"), (6, "ip6")):
+        # collapse_addresses merges overlapping/adjacent networks; nftables
+        # refuses overlapping intervals inside one set.
+        nets = list(ipaddress.collapse_addresses(n for n in src if n.version == version))
+        if not nets:
+            continue
+        addrs = nets[0] if len(nets) == 1 else "{ " + ", ".join(map(str, nets)) + " }"
+        lines.append(f"{fam} saddr {addrs} {match} accept {comment}")
+    return lines
+
+
+def generate(cfg):
+    L = []
+    a = L.append
+    a("# Generated by easyfw - do not edit, use the Firewall app instead.")
+    a(f"table inet {TABLE}")
+    a(f"delete table inet {TABLE}")
+    a(f"table inet {TABLE} {{")
+    a("  counter blocked { }")
+    a("")
+    a("  chain input {")
+    a("    type filter hook input priority filter; policy drop;")
+    a("")
+    a("    # always: loopback, replies to our own connections")
+    a('    iif "lo" accept')
+    a("    ct state established,related accept")
+    a("    ct state invalid drop")
+    a("    # late/stray TCP packets that are not a connection request (e.g. replies")
+    a("    # to connections made before the firewall started): drop quietly")
+    a("    tcp flags & (fin | syn | rst | ack) != syn ct state new drop")
+    a("")
+    a("    # always: ICMP needed for the network to work properly (and IPv6)")
+    a("    icmp type { destination-unreachable, time-exceeded, parameter-problem } accept")
+    a("    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, "
+      "parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, "
+      "nd-neighbor-advert, mld-listener-query } accept")
+    a("    ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept comment \"DHCPv6 client\"")
+    if cfg["allow_ping"]:
+        a("")
+        a("    # option: answer ping")
+        a("    icmp type echo-request limit rate 10/second accept")
+        a("    icmpv6 type echo-request limit rate 10/second accept")
+    if cfg["trust_lan"]:
+        a("")
+        a("    # option: trust the local network")
+        a(f"    ip saddr {{ {LAN4} }} accept comment \"Trusted LAN\"")
+        a(f"    ip6 saddr {{ {LAN6} }} accept comment \"Trusted LAN\"")
+    active = [r for r in cfg["rules"] if r["enabled"]]
+    if active:
+        a("")
+        a("    # allowed services")
+        for r in active:
+            for line in rule_lines(r):
+                a("    " + line)
+    a("")
+    a("    # LAN broadcast/multicast chatter nobody asked for: drop quietly")
+    a("    # (the destination-address check is a backup for packets whose")
+    a("    # pkttype is not set to broadcast/multicast)")
+    a("    meta pkttype { broadcast, multicast } drop")
+    a("    fib daddr type { broadcast, multicast } drop")
+    a("")
+    a("    # everything below this point is a blocked attempt")
+    a('    counter name "blocked"')
+    if cfg["log_blocked"]:
+        a("")
+        a("    # log what gets blocked (rate limited)")
+        a(f'    limit rate 5/second burst 10 packets log prefix "{LOG_PREFIX}" level info')
+    a("  }")
+    a("}")
+    return "\n".join(L) + "\n"
+
+
+# --------------------------------------------------------------------------
+# actions
+# --------------------------------------------------------------------------
+
+def need_root():
+    if os.geteuid() != 0:
+        sys.exit("easyfw: this command must be run as root")
+
+
+def load_config():
+    try:
+        with open(CONF_FILE) as f:
+            return validate(json.load(f))
+    except FileNotFoundError:
+        return dict(DEFAULT_CONFIG)
+
+
+def write_atomic(path, data, mode=0o644):
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def write_state(state):
+    try:
+        write_atomic(STATE_FILE, json.dumps({"state": state, "time": int(time.time())}) + "\n")
+    except OSError:
+        pass
+
+
+def nft(*args, stdin=None):
+    return subprocess.run([NFT, *args], input=stdin, text=True, capture_output=True)
+
+
+def table_loaded():
+    return nft("list", "table", "inet", TABLE).returncode == 0
+
+
+def unload():
+    if table_loaded():
+        p = nft("delete", "table", "inet", TABLE)
+        if p.returncode != 0:
+            raise ConfigError(p.stderr.strip())
+    write_state("off")
+
+
+def apply(cfg):
+    if not cfg["enabled"]:
+        unload()
+        return "off"
+    ruleset = generate(cfg)
+    # nft needs the table to exist for the "delete table" line; the first
+    # "table inet easyfw" line creates it if missing. Check first, then load
+    # (a single atomic transaction - either all rules load or none).
+    chk = nft("-c", "-f", "-", stdin=ruleset)
+    if chk.returncode != 0:
+        raise ConfigError("nftables rejected the ruleset:\n" + chk.stderr.strip())
+    p = nft("-f", "-", stdin=ruleset)
+    if p.returncode != 0:
+        raise ConfigError("failed to load ruleset:\n" + p.stderr.strip())
+    write_atomic(RULES_FILE, ruleset)
+    write_state("on")
+    return "on"
+
+
+def cmd_save():
+    need_root()
+    raw = sys.stdin.read(1024 * 1024)
+    try:
+        cfg = validate(json.loads(raw))
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"invalid JSON: {e}")
+    old = None
+    if os.path.exists(CONF_FILE):
+        with open(CONF_FILE) as f:
+            old = f.read()
+    result = apply(cfg)
+    if old is not None:
+        write_atomic(CONF_FILE + ".bak", old)
+    write_atomic(CONF_FILE, json.dumps(cfg, indent=2) + "\n")
+    print(f"firewall {result}")
+
+
+LOG_FIELDS = re.compile(r"\b(IN|SRC|DST|PROTO|SPT|DPT)=(\S*)")
+
+
+def _log_files(base):
+    """Rotated copy first (older), then the current file."""
+    files = []
+    for path in (base + ".1", base + ".1.gz", base):
+        if os.path.exists(path):
+            files.append(path)
+    return files
+
+
+def _grep_file(path):
+    import gzip
+    needle = LOG_PREFIX.encode()
+    opener = gzip.open if path.endswith(".gz") else open
+    out = []
+    try:
+        with opener(path, "rb") as f:
+            for raw in f:
+                if needle in raw:
+                    out.append(raw.decode("utf-8", "replace").rstrip("\n"))
+    except OSError:
+        pass
+    return out
+
+
+def _parse_time(line):
+    """(display text, unix timestamp or None) for a syslog / dmesg -T line."""
+    import datetime
+    m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)", line)          # rsyslog ISO
+    if m:
+        dt = datetime.datetime.fromisoformat(m.group(1))
+        return dt.strftime("%b %d %H:%M:%S"), dt.timestamp()
+    m = re.match(r"\[\w{3} (\w{3} +\d+ \d\d:\d\d:\d\d \d{4})\]", line)  # dmesg -T
+    if m:
+        dt = datetime.datetime.strptime(m.group(1), "%b %d %H:%M:%S %Y")
+        return dt.strftime("%b %d %H:%M:%S"), dt.timestamp()
+    m = re.match(r"(\w{3} +\d+ \d\d:\d\d:\d\d)", line)                      # classic syslog
+    if m:
+        text = re.sub(r" +", " ", m.group(1))
+        now = datetime.datetime.now()
+        try:
+            dt = datetime.datetime.strptime(f"{now.year} {text}", "%Y %b %d %H:%M:%S")
+        except ValueError:
+            return text, None
+        if dt > now + datetime.timedelta(days=1):   # syslog has no year: December in January
+            dt = dt.replace(year=now.year - 1)
+        return text, dt.timestamp()
+    return "", None
+
+
+def cmd_log(n):
+    """Blocked-packet log entries (oldest first) from this and last week's syslog."""
+    need_root()
+    lines = []
+    for base in ("/var/log/messages", "/var/log/syslog"):
+        for path in _log_files(base):
+            lines += _grep_file(path)
+        if lines:
+            break
+    if not lines:
+        for dmesg in ("/bin/dmesg", "/usr/bin/dmesg"):
+            if os.path.exists(dmesg):
+                try:
+                    p = subprocess.run([dmesg, "-T"], capture_output=True, text=True)
+                    lines = [l for l in p.stdout.splitlines() if LOG_PREFIX in l]
+                except OSError:
+                    pass
+                break
+    out = []
+    for line in lines[-n:]:
+        when, ts = _parse_time(line)
+        f = dict(LOG_FIELDS.findall(line))
+        src = f.get("SRC", "")
+        try:
+            src = ipaddress.ip_address(src).compressed  # fe80:0000:... -> fe80::...
+        except ValueError:
+            pass
+        out.append({"time": when, "ts": ts, "iface": f.get("IN", ""), "src": src,
+                    "proto": f.get("PROTO", ""), "dport": f.get("DPT", ""), "raw": line})
+    print(json.dumps(out))
+
+
+# --------------------------------------------------------------------------
+# emergency lockdown
+# --------------------------------------------------------------------------
+#
+# A separate table that runs before everything else (priority -300) and drops
+# all traffic except loopback - including already-open connections and
+# forwarded (VM/container) traffic. Independent of the normal firewall: it
+# works even when that is off, and lifting it leaves the normal rules as they
+# are. The flag file makes it survive a reboot.
+
+def lockdown_ruleset():
+    return f"""# easyfw EMERGENCY LOCKDOWN - all traffic blocked except loopback
+table inet {LOCK_TABLE}
+delete table inet {LOCK_TABLE}
+table inet {LOCK_TABLE} {{
+  chain input {{
+    type filter hook input priority -300; policy drop;
+    iif "lo" accept
+  }}
+  chain forward {{
+    type filter hook forward priority -300; policy drop;
+  }}
+  chain output {{
+    type filter hook output priority -300; policy drop;
+    oif "lo" accept
+    # reject (not drop) so programs fail at once instead of hanging
+    meta l4proto tcp reject with tcp reset
+    reject with icmpx admin-prohibited
+  }}
+}}
+"""
+
+
+def lockdown_loaded():
+    return nft("list", "table", "inet", LOCK_TABLE).returncode == 0
+
+
+def engage_lockdown():
+    need_root()
+    p = nft("-f", "-", stdin=lockdown_ruleset())
+    if p.returncode != 0:
+        raise ConfigError("could not engage lockdown:\n" + p.stderr.strip())
+    write_atomic(LOCKDOWN_FLAG, time.strftime("%Y-%m-%d %H:%M:%S\n"))
+
+
+def lift_lockdown():
+    need_root()
+    if lockdown_loaded():
+        p = nft("delete", "table", "inet", LOCK_TABLE)
+        if p.returncode != 0:
+            raise ConfigError("could not lift lockdown:\n" + p.stderr.strip())
+    try:
+        os.unlink(LOCKDOWN_FLAG)
+    except FileNotFoundError:
+        pass
+
+
+def sync_lockdown():
+    """At boot / on apply: make the kernel match the flag file."""
+    if os.path.exists(LOCKDOWN_FLAG) and not lockdown_loaded():
+        engage_lockdown()
+
+
+# --------------------------------------------------------------------------
+# statistics monitor
+# --------------------------------------------------------------------------
+
+def read_blocked_counter():
+    """Packets counted by the 'blocked' counter, or None if the firewall is off."""
+    p = nft("list", "counter", "inet", TABLE, "blocked")
+    if p.returncode != 0:
+        return None
+    m = re.search(r"packets (\d+)", p.stdout)
+    return int(m.group(1)) if m else None
+
+
+def monitor_pid():
+    """PID of the running monitor, or None."""
+    try:
+        with open(MONITOR_PID) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().split(b"\0")
+        if any(c.endswith(b"easyfw") for c in cmd) and b"monitor" in cmd:
+            return pid
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def ensure_monitor():
+    if os.geteuid() != 0 or monitor_pid():
+        return
+    subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "monitor"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+
+
+def stop_monitor():
+    pid = monitor_pid()
+    if pid:
+        import signal
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(30):
+            if not os.path.exists(f"/proc/{pid}"):
+                break
+            time.sleep(0.1)
+
+
+def cmd_monitor():
+    """Sample the blocked counter and keep rolling per-minute/per-hour totals.
+
+    Stats survive monitor restarts (they are re-read from STATS_FILE) and are
+    reset at boot because /run is a tmpfs.
+    """
+    import signal
+    need_root()
+    if monitor_pid() and monitor_pid() != os.getpid():
+        sys.exit("easyfw: monitor already running")
+    write_atomic(MONITOR_PID, f"{os.getpid()}\n")
+
+    def bye(*_):
+        try:
+            os.unlink(MONITOR_PID)
+        except OSError:
+            pass
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGINT, bye)
+
+    now = time.time()
+    old = {}
+    try:
+        with open(STATS_FILE) as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        pass
+    since = old.get("since", int(now))
+    total = int(old.get("total", 0))
+    # buckets: {minute_number: count}, {hour_number: count}
+    minutes = {int(k): v for k, v in old.get("_minute_buckets", {}).items()}
+    hours = {int(k): v for k, v in old.get("_hour_buckets", {}).items()}
+
+    last = None
+    first = True
+    last_written = None
+    while True:
+        try:
+            now = time.time()
+            packets = read_blocked_counter()
+            state = "off" if packets is None else "on"
+            delta = 0
+            if packets is not None:
+                if last is None:
+                    # firewall just came up: count what's there, except on the
+                    # very first sample (we may be restarting mid-way)
+                    delta = 0 if first else packets
+                elif packets < last:
+                    delta = packets          # ruleset reloaded, counter reset
+                else:
+                    delta = packets - last
+            last = packets
+            first = False
+
+            m, h = int(now // 60), int(now // 3600)
+            if delta:
+                total += delta
+                minutes[m] = minutes.get(m, 0) + delta
+                hours[h] = hours.get(h, 0) + delta
+            minutes = {k: v for k, v in minutes.items() if k > m - 60}
+            hours = {k: v for k, v in hours.items() if k > h - 24}
+
+            stats = {
+                "version": 1,
+                "state": state,
+                "since": since,
+                "total": total,
+                "last_10min": sum(v for k, v in minutes.items() if k > m - 10),
+                "last_hour": sum(minutes.values()),
+                "last_24h": sum(hours.values()),
+                # oldest -> newest, handy for graphs / sparklines
+                "per_minute": [minutes.get(k, 0) for k in range(m - 59, m + 1)],
+                "per_hour": [hours.get(k, 0) for k in range(h - 23, h + 1)],
+                "_minute_buckets": minutes,
+                "_hour_buckets": hours,
+            }
+            key = (state, total, m)
+            if key != last_written:
+                stats["time"] = int(now)
+                write_atomic(STATS_FILE, json.dumps(stats) + "\n")
+                last_written = key
+        except Exception:
+            pass  # never die; try again next round
+        time.sleep(MONITOR_INTERVAL)
+
+
+def read_stats(max_age=180):
+    """Stats written by the monitor, or None if missing/stale (no root needed)."""
+    try:
+        with open(STATS_FILE) as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if time.time() - s.get("time", 0) > max_age:
+        return None
+    return s
+
+
+def set_enabled(enabled):
+    need_root()
+    cfg = load_config()
+    cfg["enabled"] = enabled
+    result = apply(cfg)
+    write_atomic(CONF_FILE, json.dumps(cfg, indent=2) + "\n")
+    return result
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    try:
+        if cmd in ("start", "apply", "restart", "save", "enable", "disable"):
+            ensure_monitor()
+        if cmd in ("start", "apply", "restart"):
+            need_root()
+            sync_lockdown()
+        if cmd in ("start", "apply"):
+            print("firewall", apply(load_config()))
+            if os.path.exists(LOCKDOWN_FLAG):
+                print("LOCKDOWN is engaged - all traffic is blocked (easyfw unlock to lift)")
+        elif cmd == "lockdown":
+            engage_lockdown()
+            print("LOCKDOWN engaged - all traffic in and out is blocked")
+        elif cmd == "unlock":
+            lift_lockdown()
+            print("lockdown lifted")
+        elif cmd == "enable":
+            print("firewall", set_enabled(True))
+        elif cmd == "disable":
+            print("firewall", set_enabled(False))
+        elif cmd in ("version", "--version"):
+            print(f"easyfw {VERSION}")
+        elif cmd == "monitor":
+            cmd_monitor()
+        elif cmd == "stop-monitor":
+            need_root()
+            stop_monitor()
+        elif cmd == "stats":
+            try:
+                with open(STATS_FILE) as f:
+                    s = json.load(f)
+                print(json.dumps({k: v for k, v in s.items() if not k.startswith("_")}, indent=2))
+            except (OSError, ValueError):
+                print("no statistics yet (is the monitor running?)")
+        elif cmd == "stop":
+            need_root()
+            unload()
+            print("firewall off")
+        elif cmd == "restart":
+            need_root()
+            unload()
+            print("firewall", apply(load_config()))
+        elif cmd == "status":
+            need_root()
+            if lockdown_loaded():
+                print("LOCKDOWN engaged - all traffic in and out is blocked\n")
+            if table_loaded():
+                print("firewall on\n")
+                print(nft("list", "table", "inet", TABLE).stdout)
+            else:
+                print("firewall off")
+        elif cmd == "show":
+            need_root()
+            p = nft("list", "table", "inet", TABLE)
+            print(p.stdout if p.returncode == 0 else "Firewall is off - no easyfw rules are loaded.")
+        elif cmd == "save":
+            cmd_save()
+        elif cmd == "log":
+            cmd_log(min(int(argv[2]) if len(argv) > 2 else 200, 20000))
+        elif cmd == "generate":
+            if len(argv) > 2:
+                with open(argv[2]) as f:
+                    cfg = validate(json.load(f))
+            else:
+                cfg = load_config()
+            sys.stdout.write(generate(cfg))
+        else:
+            print(__doc__)
+            return 2
+    except ConfigError as e:
+        print(f"easyfw: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:  # show a readable message in the GUI, not a traceback
+        print(f"easyfw: unexpected error: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
